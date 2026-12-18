@@ -12,12 +12,13 @@ import { Code } from '@tiptap/extension-code'
 import Image from '@tiptap/extension-image'
 import Placeholder from '@tiptap/extension-placeholder'
 import { RichMarkdownTaskItem } from '../lists/rich-markdown-task-item'
-import { RichMarkdownTable } from '../tables/rich-markdown-table'
+import { createRichMarkdownTable } from '../tables/rich-markdown-table'
 import { TableCell, TableHeader, TableRow } from '@tiptap/extension-table'
-import { BlockMath, InlineMath } from '@tiptap/extension-mathematics'
+import { BlockMath } from '@tiptap/extension-mathematics'
+import { MARKDOWN_MATH_KATEX_SETTINGS } from '../../../../../../shared/markdown/markdown-math-rules'
 import { createRichMarkdownExtension } from './rich-markdown-extension'
+import { RichMarkdownInlineMath } from './rich-markdown-inline-math'
 import { RichMarkdownClipboardLinkOrigin } from '../clipboard/rich-markdown-clipboard-link-origin'
-import { createLowlight, common } from 'lowlight'
 import {
   acquireLocalImageSrcLease,
   loadLocalImageSrc
@@ -42,19 +43,19 @@ import { createRichMarkdownAnnotationHighlightExtension } from '../review/rich-m
 import type { RichMarkdownEditorCodec } from '../document/rich-markdown-source-transport'
 import { createRichMarkdownHtmlSuperscriptLink } from '../citations/rich-markdown-html-superscript-link'
 import type { RichMarkdownHtmlSuperscriptLinkContext } from '../citations/rich-markdown-html-superscript-link-context'
+import { RichMarkdownListKeymap } from '../lists/rich-markdown-list-keymap'
+import { RichMarkdownListItem } from '../lists/rich-markdown-list-item'
 import { RichMarkdownOrderedList } from '../lists/rich-markdown-ordered-list'
 import { RichMarkdownParagraph } from './rich-markdown-paragraph'
+import { RichMarkdownHeading } from './rich-markdown-heading'
 import { RichMarkdownCodeBlockLowlight } from '../code-blocks/rich-markdown-lowlight'
 import { RichMarkdownTaskList } from '../lists/rich-markdown-task-list'
-import { createCachedLowlight } from '../code-blocks/rich-markdown-lowlight-cache'
-import { documentResourceAccess } from '@/lib/local-file-access'
+import { documentResourceAccess } from '@/lib/files/access/local-file-access'
 import { attachRichMarkdownImageErrorLink } from '../images/rich-markdown-image-error-link'
 import {
   readRichMarkdownImageRuntimeContext,
   resolveRichMarkdownImageUrl
 } from '../images/rich-markdown-image-context'
-
-const lowlight = createCachedLowlight(createLowlight(common))
 
 const RichMarkdownCode = Code.extend({
   // Permit linked code labels while keeping emphasis marks excluded.
@@ -86,10 +87,16 @@ export function createRichMarkdownExtensions({
       code: false,
       codeBlock: false,
       orderedList: false,
+      listItem: false,
+      listKeymap: false,
+      heading: false,
       paragraph: false,
       trailingNode: false
     }),
+    RichMarkdownListKeymap,
+    RichMarkdownListItem,
     RichMarkdownParagraph,
+    RichMarkdownHeading,
     RichMarkdownTrailingParagraph,
     RichMarkdownCode,
     RichMarkdownCodeBlockLowlight.extend({
@@ -100,7 +107,6 @@ export function createRichMarkdownExtensions({
         })
       }
     }).configure({
-      lowlight,
       defaultLanguage: null
     }),
     RichMarkdownLink.configure({
@@ -125,13 +131,17 @@ export function createRichMarkdownExtensions({
         return ({ node, HTMLAttributes, editor }) => {
           // A wrapper prevents native image-byte dragging from conflicting with ProseMirror’s schema-node relocation.
           const dom = document.createElement('span')
-          // Keep the image wrapper inline so it cannot break surrounding text onto separate lines.
-          dom.style.display = 'inline-block'
+          // Inline, not inline-block: a shrink-to-fit wrapper collapses an SVG that has a viewBox but no width to 0×0.
+          dom.style.display = 'inline'
           dom.style.lineHeight = '0'
-          dom.style.maxWidth = '100%'
 
           const img = document.createElement('img')
           img.draggable = false
+          // Undo preflight's block, middle-aligned images so text keeps flowing around them as before.
+          img.style.display = 'inline-block'
+          img.style.verticalAlign = 'baseline'
+          // Why: the wrapper's line-height: 0 would clip a broken image's alt text.
+          img.style.lineHeight = 'normal'
           let renderedAttributeNames = new Set<string>()
           const syncImageAttributes = (attributes: Record<string, unknown>): void => {
             const nextNames = new Set<string>()
@@ -256,21 +266,13 @@ export function createRichMarkdownExtensions({
     }),
     RichMarkdownOrderedList,
     RichMarkdownTaskList,
-    RichMarkdownTaskItem.configure({
-      nested: true
-    }),
+    RichMarkdownTaskItem.configure({ nested: true }),
     ...createOrcaDetailsExtensions(),
-    RichMarkdownTable.configure({
-      resizable: false
-    }),
+    createRichMarkdownTable(htmlSuperscriptLinks),
     TableRow,
     TableHeader,
     TableCell,
-    InlineMath.configure({
-      katexOptions: {
-        throwOnError: false
-      }
-    }),
+    RichMarkdownInlineMath,
     BlockMath.extend({
       markdownTokenizer:
         BlockMath.config.markdownTokenizer &&
@@ -281,10 +283,7 @@ export function createRichMarkdownExtensions({
             }
           : BlockMath.config.markdownTokenizer
     }).configure({
-      katexOptions: {
-        displayMode: true,
-        throwOnError: false
-      }
+      katexOptions: { ...MARKDOWN_MATH_KATEX_SETTINGS, displayMode: true, throwOnError: false }
     }),
     createRichMarkdownLiteral(codec.transport),
     ...(htmlSuperscriptLinks

@@ -1,20 +1,15 @@
 import { toast } from 'sonner'
-import {
-  parseRoutableExecutionHostId,
-  type ExecutionHostId
-} from '../../../../../../shared/execution-host'
+import { agentActionSender } from '@/lib/workspace/ownership/owner-agent-action'
+import { parseRoutableExecutionHostId } from '../../../../../../shared/execution-host/execution-host'
+import type { ExecutionHostId } from '../../../../../../shared/execution-host/execution-host'
 import { translate } from '@/i18n/i18n'
 import { useAppStore } from '@/store/index'
-import type { AiVaultSession } from '../../../../../../shared/ai-vault/contracts/ai-vault-types'
 import { agentLabel } from '../../../../../../shared/ai-vault/session-display/ai-vault-session-filters'
-import {
-  CLI_CONVERSATION_ADOPTING_AGENTS,
-  type CliConversationRowAgent
-} from '../../../../../../shared/structured-agent-cli-conversation-adoption'
-import { hasRuntimeRpcErrorCode } from '../../../../../../shared/runtime-rpc-error-code'
+import { CLI_CONVERSATION_ADOPTING_AGENTS } from '../../../../../../shared/agent-session/view/structured-agent-cli-conversation-adoption'
+import type { CliConversationRowAgent } from '../../../../../../shared/agent-session/view/structured-agent-cli-conversation-adoption'
+import { hasRuntimeRpcErrorCode } from '../../../../../../shared/remote-runtime/rpc/runtime-rpc-error-code'
 import { prepareAiVaultSessionForResume } from '@/lib/agent-session/resume/history/ai-vault-session-resume-preparation'
 import { adoptAgentSessionLaunchVerdict } from '@/lib/agent-session/launch/routing/agent-session-launch-plan'
-import type { AgentLaunchRequestId } from '@/lib/agent-session/launch/routing/agent-launch-request-id'
 import { activateAndRevealWorkspace } from '@/lib/workspace/activation/worktree-activation'
 import {
   beginStructuredAgentSessionProvisionalLaunch,
@@ -22,10 +17,13 @@ import {
 } from '@/lib/agent-session/structured-agent-session-provisional-tab'
 import { admitStructuredLaunchOnHost } from '@/lib/agent-session/launch/structured-agent-session-host-admission'
 import { toRuntimeWorktreeSelector } from '@/runtime/rpc/targets/runtime-worktree-selector'
-import { cliConversationExitGuidance } from '@/lib/cli-conversation-exit-guidance'
+import { cliConversationExitGuidance } from '@/lib/agent-session/resume/history/cli-conversation-exit-guidance'
 import { structuredLaunchFailure } from '@/lib/agent-session/launch/structured-agent-session-launch-failure'
+import { agentSessionWriteFailureText } from '@/components/native-chat/messages/notices/agent-session-write-notice-text'
 import { workspaceHasSleepingAgentSessions } from '@/lib/workspace/activation/worktree-agent-activation-gate'
 import { resolveWebSessionVisibleTabId } from '@/runtime/web-session-tabs-sync/navigation/web-session-focus-intent'
+import type { AiVaultSession } from '../../../../../../shared/ai-vault/contracts/ai-vault-types'
+
 import type { TuiAgent } from '../../../../../../shared/agent-launch/catalog/tui-agent'
 import type { StructuredAgentLaunchSettlement } from '@/lib/agent-session/launch/continuation/structured-agent-launch-settlement'
 import type { NativeChatComposerFocusIntent } from '@/components/native-chat/composer/focus/native-chat-composer-focus-intent'
@@ -35,6 +33,8 @@ export type AiVaultChatReplacement = {
   afterTabId: string
   /** Told the new tab's id once it opens. */
   focusIntent: NativeChatComposerFocusIntent
+  /** Returns false once the user navigated away so delayed preparation never steals focus. */
+  current?: () => boolean
   /** Called once; null means no launch began. Return true to suppress the already-handled failure toast. */
   onSettled: (settlement: StructuredAgentLaunchSettlement | null) => boolean
 }
@@ -51,15 +51,22 @@ export function activateAiVaultResumeWorkspace(
 
 /** Adopt through the eligibility verdict; silent terminal fallback would hide actionable refusals. */
 export async function resumeAiVaultSessionInNewChat(
-  session: AiVaultSession,
+  session: AiVaultSession | { executionHostId: ExecutionHostId; sessionId: string; prepared: true },
   rowAgent: CliConversationRowAgent,
   worktreeId: string,
-  requestId: AgentLaunchRequestId,
+  requestId: string,
   replacing?: AiVaultChatReplacement
 ): Promise<void> {
   try {
     const recordingHost = parseRoutableExecutionHostId(session.executionHostId)
-    const workspaceOwner = structuredLaunchOwner({ route: 'structured-native-chat' }, worktreeId)
+    // The owner listener already verified the prepared session's exact workspace and host.
+    const workspaceOwner = structuredLaunchOwner(
+      {
+        route: 'structured-native-chat',
+        executionHostId: 'prepared' in session ? session.executionHostId : undefined
+      },
+      worktreeId
+    )
     if (
       !recordingHost ||
       recordingHost.kind === 'ssh' ||
@@ -69,10 +76,22 @@ export async function resumeAiVaultSessionInNewChat(
     }
     const executionHostId = recordingHost.id
     // Reuse terminal preparation to repin Codex rows from legacy shared homes before host lookup.
+    const prepared = 'prepared' in session ? session : prepareAiVaultSessionForResume(session)
+    const send =
+      !replacing && !('prepared' in session) && agentActionSender(worktreeId, executionHostId)
+    if (send) {
+      const { sessionId } = await prepared
+      await send({ action: 'resume', agent: rowAgent, sessionId }, requestId)
+      return
+    }
     const [preparedSession, agent] = await Promise.all([
-      prepareAiVaultSessionForResume(session),
+      prepared,
       adoptingAgentOnHost(rowAgent, worktreeId, executionHostId)
     ])
+    if (replacing?.current?.() === false) {
+      replacing.onSettled(null)
+      return
+    }
     const plan = adoptAgentSessionLaunchVerdict({
       route: 'structured-native-chat',
       requestId,
@@ -87,11 +106,18 @@ export async function resumeAiVaultSessionInNewChat(
       plan,
       hooks: {},
       ...(replacing
-        ? { afterTabId: replacing.afterTabId, focusIntent: replacing.focusIntent }
+        ? {
+            afterTabId: replacing.afterTabId,
+            focusIntent: replacing.focusIntent,
+            ...(replacing.current ? { canOpenAdmitted: replacing.current } : {})
+          }
         : {}),
       beforeOpen: waitForCreate
         ? undefined
         : () => {
+            if (replacing?.current?.() === false) {
+              return false
+            }
             if (
               useAppStore.getState().activeWorktreeId !== worktreeId ||
               structuredLaunchOwner({ route: 'structured-native-chat' }, worktreeId)
@@ -189,6 +215,11 @@ function notifyAiVaultSessionResumeInChatFailure(
         { agent: agentLabel(rowAgent) }
       )
     )
+    return
+  }
+  // The host refuses this before any chat opens, so the toast says where it was saved.
+  if (failure?.code === 'agent_session_identity_required' && failure.details?.otherFolder) {
+    toast.error(agentSessionWriteFailureText(failure, 'read-history'))
     return
   }
   if (

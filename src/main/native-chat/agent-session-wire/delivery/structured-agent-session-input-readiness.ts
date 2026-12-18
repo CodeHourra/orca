@@ -1,3 +1,4 @@
+import { refuseLiveInput } from '../providers/structured-agent-session-dispatch-input'
 import type {
   StructuredAgentSessionProviderChild,
   StructuredAgentSessionHostSession
@@ -5,24 +6,46 @@ import type {
 import type { StructuredAgentSessionDeliveryLoopDeps } from './structured-agent-session-delivery-loop-deps'
 import { StructuredAgentSessionInputNotAdmitted } from './structured-agent-session-input-admission'
 import { structuredAgentSessionStartFailure } from '../startup/structured-agent-session-failure-text'
+import { isBoundProviderChildExitedError } from '../startup/structured-agent-session-acquire-aborts'
 import { structuredAgentSessionEndedChildFailure } from '../termination/structured-agent-session-ended-child-failure'
 import { sameProviderChild } from '../host/structured-agent-session-provider-child'
 import { agentSessionFailureFact } from '../../../../shared/agent-session/failures/agent-session-failure'
 import { agentSessionFailureWords } from '../../../../shared/agent-session/failures/agent-session-failure-words'
-import type { StructuredAgentSessionCurrentWork } from '../observations/structured-agent-session-current-work'
+import type { StructuredAgentSessionObservedWork } from '../observations/structured-agent-session-observed-work'
 import { structuredAgentSessionCommandRunning } from '../operations/structured-agent-session-command-turn'
-import type { AgentSessionJournal } from '../../agent-session-journal/journal-store'
+import type { SqlAgentSessionJournal as AgentSessionJournal } from '../../agent-session-journal/journal-sql-store'
 import type { AgentJournalSubmission } from '../../../../shared/agent-session/journal/agent-session-journal-types'
 import { agentJournalSubmissionKey } from '../../../../shared/agent-session/journal/agent-session-journal-item-key'
-import { orchestrationMailNotice } from '../../../../shared/agent-session/agent-session-message-source'
-import { pendingPromptsAllUnanswerableHere } from '../../../../shared/agent-session/agent-session-approval-subject'
+import { orchestrationMailNotice } from '../../../../shared/agent-session/journal/agent-session-message-source'
+import { pendingPromptsAllUnanswerableHere } from '../../../../shared/agent-session/requests/prompts/agent-session-approval-subject'
+
+/** A settled restart send needs no account check and no journal read on the next restart. */
+export function settleRestartSelection(
+  session: Pick<StructuredAgentSessionHostSession, 'restartSelection'> | undefined,
+  messageId: string
+): void {
+  if (session?.restartSelection?.messageId === messageId) {
+    delete session.restartSelection
+  }
+}
+
+/** Readiness refused this send before handover; its rejection is final. */
+export async function rejectUnreadyInput(
+  session: StructuredAgentSessionHostSession,
+  clientMessageId: string,
+  fence: number,
+  outcome: NonNullable<StructuredAgentSessionInputNotAdmitted['outcome']>
+): Promise<void> {
+  await session.journal.resolveDispatch({ clientMessageId, fence, ...outcome })
+  settleRestartSelection(session, clientMessageId)
+}
 
 /** Queue conversion and provider handoff use the same live child acceptance rule. */
 export function structuredAgentSessionChildAcceptsInput(input: {
   child: StructuredAgentSessionProviderChild | null | undefined
   current: boolean
   stopping: boolean
-  work: StructuredAgentSessionCurrentWork | null
+  work: Pick<StructuredAgentSessionObservedWork, 'activeTurnId'> | null
 }): boolean {
   return Boolean(
     input.current &&
@@ -34,69 +57,95 @@ export function structuredAgentSessionChildAcceptsInput(input: {
 }
 
 /** A consumed automatic card still obeys live pauses until the provider owns its input. */
-export function structuredAutomaticMailWaits(
+export async function structuredAutomaticMailWaits(
   journal: AgentSessionJournal,
   submission: AgentJournalSubmission,
-  work: StructuredAgentSessionCurrentWork | null
-): boolean {
+  work: StructuredAgentSessionObservedWork | null
+): Promise<boolean> {
   if (
     submission.origin !== 'host' ||
     submission.queuedMessageId === undefined ||
-    journal.queuedMessages.get(submission.queuedMessageId)?.consumedAs !==
+    (await journal.queuedMessages.get(submission.queuedMessageId))?.consumedAs !==
       submission.clientMessageId
   ) {
     return false
   }
-  const body = journal.itemBody(agentJournalSubmissionKey(submission.clientMessageId))
+  const body = await journal.reads.itemBody(agentJournalSubmissionKey(submission.clientMessageId))
   if (body?.kind !== 'message' || !orchestrationMailNotice(body.from)) {
     return false
   }
-  const cards = journal.inputOrder.cards
-  cards.ensure(journal.queuedMessages.inputState())
   return Boolean(
-    cards.failureHolds() ||
+    (await journal.queuedMessages.failureHolds()) ||
     (work?.hasActionablePrompt() && !pendingPromptsAllUnanswerableHere(work.actionablePrompts()))
   )
 }
 
 /** Rechecked on the host lane before preparation and the synchronous provider enqueue. */
-export function assertStructuredAgentSessionInputReady(input: {
+export async function assertStructuredAgentSessionInputReady(input: {
   deps: StructuredAgentSessionDeliveryLoopDeps
   sessionId: string
   session: StructuredAgentSessionHostSession
   binding: StructuredAgentSessionProviderChild
-  next: AgentJournalSubmission
+  next: AgentJournalSubmission & { liveTurnId?: string }
   disposed: boolean
   signal?: AbortSignal
-}): void {
+}): Promise<void> {
   const { deps, sessionId, session, binding, next, disposed, signal } = input
+  const work = await deps.currentWork(sessionId)
+  if (next.liveTurnId !== undefined && work?.activeTurnId() !== next.liveTurnId) {
+    refuseLiveInput()
+  }
+  const waits = await structuredAutomaticMailWaits(session.journal, next, work)
+  const stopping = await deps.stopping(sessionId)
   const current = deps.sessions.get(sessionId) === session && session.child === binding
   if (
     signal?.aborted ||
     disposed ||
     deps.sessions.get(sessionId) !== session ||
-    session.journal.submission(next.clientMessageId)?.dispatchState !== 'pending' ||
     !structuredAgentSessionChildAcceptsInput({
       child: binding,
       current,
-      stopping: deps.stopping(sessionId),
-      work: deps.currentWork(sessionId)
+      stopping,
+      work
     })
   ) {
     const ended = session.lastEndedChild
+    const endedCause =
+      ended && sameProviderChild(ended, binding)
+        ? structuredAgentSessionEndedChildFailure(ended)
+        : null
+    const cause =
+      endedCause ??
+      (isBoundProviderChildExitedError(signal?.reason)
+        ? { failure: signal.reason.failure ?? agentSessionFailureFact('providerExited') }
+        : { failure: agentSessionFailureFact('cancelled') })
+    const words = structuredAgentSessionStartFailure(
+      cause,
+      await deps.failureTextContext(sessionId)
+    )
     throw new StructuredAgentSessionInputNotAdmitted({
       state: 'rejected',
-      ...structuredAgentSessionStartFailure(
-        (ended && sameProviderChild(ended, binding)
-          ? structuredAgentSessionEndedChildFailure(ended)
-          : null) ?? {
-          failure: agentSessionFailureFact('cancelled', { neverReachedAgent: true })
-        },
-        deps.failureTextContext(sessionId)
+      ...words,
+      rejection: { ...words.rejection, neverReachedAgent: true }
+    })
+  }
+  const selection = session.restartSelection
+  if (
+    selection?.messageId === next.clientMessageId &&
+    !selection.current(
+      binding.accountTarget ?? binding.accountKey,
+      deps.record(sessionId)?.launchedAccount?.accountId === 'auth:gemini-api-key'
+    )
+  ) {
+    throw new StructuredAgentSessionInputNotAdmitted({
+      state: 'rejected',
+      ...agentSessionFailureWords(
+        agentSessionFailureFact('accountSwitchInProgress', { neverReachedAgent: true }),
+        { surface: 'rejection' }
       )
     })
   }
-  if (structuredAutomaticMailWaits(session.journal, next, deps.currentWork(sessionId))) {
+  if (waits) {
     throw new StructuredAgentSessionInputNotAdmitted({
       state: 'rejected',
       ...agentSessionFailureWords(

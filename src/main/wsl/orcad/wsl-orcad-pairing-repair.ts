@@ -16,48 +16,64 @@ import { notifyManagedOrcadPairingRepaired } from '../../managed-server/lifecycl
 import type { WslOrcadHostTarget } from './wsl-orcad-host-target'
 import { type WslOrcadHostTransport, createWslOrcadHostTransport } from './wsl-orcad-host-transport'
 import type { WslOrcadPairingRecovery } from './wsl-orcad-pairing-identity'
+import {
+  assertBackgroundStillRunning,
+  assertNoHeldBackgroundStop,
+  isBackgroundFenced
+} from './wsl-orcad-background-stop-fences'
 
 type WslOrcadHostAccess = { target: WslOrcadHostTarget; connection: WslOrcadHostTransport }
 
 export function liveWslOrcadPairingRepairDeps(
   userDataPath: string
 ): ManagedOrcadPairingRepairDeps<WslOrcadHostAccess> {
-  const record = (environmentId: string) => {
-    const found = findWslHostDeployment(userDataPath, environmentId)
+  const record = async (environmentId: string) => {
+    const found = await findWslHostDeployment(userDataPath, environmentId)
     if (!found) {
       throw new OrcadManagedPairingRepairFailedError('this server is not a WSL host')
     }
     return found
   }
   return {
-    resolve: (environmentId) => resolveEnvironment(userDataPath, environmentId),
+    resolve: async (environmentId) => await resolveEnvironment(userDataPath, environmentId),
     connect: async (environment: KnownRuntimeEnvironment) => {
       const target: WslOrcadHostTarget = {
         kind: 'wsl',
         id: environment.id,
-        distro: record(environment.id).distro,
+        distro: (await record(environment.id)).distro,
         label: environment.name
       }
-      return { target, connection: createWslOrcadHostTransport({ target }) }
+      const connection = createWslOrcadHostTransport({ target })
+      // A no-boot connect's repair runs after its deploy: its stop fence, still held, gates every
+      // wsl.exe here, loop or direct, so a terminate heard meanwhile can't boot it (E9). Only then:
+      // a gated transport notes its loop's exits as stops, which a user's transport never does.
+      if (isBackgroundFenced(target.distro)) {
+        connection.gateSpawns(() => assertNoHeldBackgroundStop(target.distro))
+      }
+      return { target, connection }
     },
     readReadiness: async (access) => {
       try {
+        // A dial the terminate killed may precede this repair: a background one re-proves first.
+        await assertBackgroundStillRunning(access.target.distro)
         return await readActiveManagedOrcadReadiness(access)
       } finally {
         access.connection.dispose()
       }
     },
-    ports: (environment) => {
-      const found = findWslHostDeployment(userDataPath, environment.id)
+    ports: async (environment) => {
+      const found = await findWslHostDeployment(userDataPath, environment.id)
       return found ? { localPort: found.localPort, remotePort: found.remotePort } : null
     },
-    refresh: (environmentId, pairingCode) => {
-      const { localPort, remotePort } = record(environmentId)
-      return refreshWslHostPairing(userDataPath, environmentId, {
-        pairingCode,
-        localPort,
-        remotePort
-      }).environment
+    refresh: async (environmentId, pairingCode) => {
+      const { localPort, remotePort } = await record(environmentId)
+      return (
+        await refreshWslHostPairing(userDataPath, environmentId, {
+          pairingCode,
+          localPort,
+          remotePort
+        })
+      ).environment
     },
     repaired: notifyManagedOrcadPairingRepaired,
     now: Date.now

@@ -1,4 +1,4 @@
-import { ImeTextarea } from '@/lib/ime-text-field'
+import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { CircleDot, ExternalLink, GitMerge, LoaderCircle, RefreshCw, Send, X } from 'lucide-react'
 import * as VisuallyHidden from 'radix-ui/visually-hidden'
 import { Button } from '@/components/ui/button'
@@ -11,10 +11,10 @@ import {
 } from '@/components/ui/sheet'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useTranslate } from '@/i18n/use-translate'
-import { hasBoundedCommentBodyText } from '@/lib/comment-body-submit-state'
-import { isScreenSubmitShortcut } from '@/lib/screen-submit-shortcut'
-import type { GitLabWorkItem } from '../../../../shared/gitlab-types'
-import { normalizeGitLabLabels, StateBadge } from '../gitlab-item-dialog-parts'
+import { hasBoundedCommentBodyText } from '@/lib/source-control/review/comments/comment-body-submit-state'
+import { isScreenSubmitShortcut } from '@/lib/keyboard/screen-submit-shortcut'
+import type { GitLabWorkItem } from '../../../../shared/gitlab/gitlab-types'
+import { normalizeGitLabLabels, StateBadge } from './gitlab-item-dialog-parts'
 import { GitLabConversationTab } from './gitlab-conversation-tab'
 import { GitLabDescriptionTab } from './gitlab-description-tab'
 import { GitLabFilesTab } from './gitlab-files-tab'
@@ -58,7 +58,8 @@ export function GitLabItemDialogView({
   const isMR = item?.type === 'mr'
   // Why: details belong to this item (reset on switch) and a reread after a write is newer than the list row.
   const visibleState = details?.item.state ?? item?.state
-  const canClose = isMR && visibleState === 'opened'
+  // GitLab closes drafts like any open MR; only merging waits for Ready.
+  const canClose = isMR && (visibleState === 'opened' || visibleState === 'draft')
   const canReopen = isMR && visibleState === 'closed'
   const canMerge = isMR && visibleState === 'opened'
   const visibleTitle = details?.item.title || item?.title || ''
@@ -183,7 +184,7 @@ export function GitLabItemDialogView({
               <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 scrollbar-sleek">
                 {/* Why: a failed reread keeps the loaded content; the error replaces nothing and the write owns its feedback. */}
                 {error && !details ? (
-                  <div className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
+                  <div className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive wrap-anywhere">
                     {error}
                   </div>
                 ) : null}

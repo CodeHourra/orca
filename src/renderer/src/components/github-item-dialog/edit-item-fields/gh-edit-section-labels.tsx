@@ -1,7 +1,7 @@
 import React from 'react'
 import { ChevronDown, LoaderCircle, Pencil } from 'lucide-react'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { cn } from '@/lib/utils'
+import { cn } from '@/lib/class-names'
 import { useTranslate } from '@/i18n/use-translate'
 import { GitHubLabelsSettingsLink } from './github-labels-settings-link'
 
@@ -56,7 +56,7 @@ export function GHEditSectionLabelsColumn({
           </PopoverTrigger>
           <PopoverContent className="popover-scroll-content scrollbar-sleek w-60 p-1" align="end">
             {repoLabels.error ? (
-              <div className="px-2 py-3 text-center text-[12px] text-destructive">
+              <div className="px-2 py-3 text-center text-[12px] text-destructive wrap-anywhere">
                 {repoLabels.error}
               </div>
             ) : null}
@@ -158,7 +158,7 @@ export function GHEditSectionLabelsPill({
       </PopoverTrigger>
       <PopoverContent className="popover-scroll-content scrollbar-sleek w-52 p-1" align="start">
         {repoLabels.error ? (
-          <div className="px-2 py-3 text-center text-[12px] text-destructive">
+          <div className="px-2 py-3 text-center text-[12px] text-destructive wrap-anywhere">
             {repoLabels.error}
           </div>
         ) : null}

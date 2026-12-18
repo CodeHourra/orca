@@ -1,4 +1,5 @@
-import type { AgentLaunchRequestId } from '@/lib/agent-session/launch/routing/agent-launch-request-id'
+import { launchAgentInWebHostTab } from './launch-agent-web-host-tab'
+import type { AgentLaunchExecutionContext } from './launch-agent-execution-context'
 import type { AgentStartupPlan } from '../../../../../../shared/agent-launch/startup/tui-agent-startup'
 import { useAppStore } from '@/store/index'
 import { agentTabLaunchStore } from '@/lib/agent-session/launch/new-tab/launch-agent-execution-context'
@@ -16,7 +17,7 @@ import type { StructuredLaunchTerminal } from '@/lib/agent-session/launch/struct
 /** The user action this launch serves: minted where that action is handled, or carried by the
  *  route the caller already planned for it. */
 export type LaunchAgentInNewTabRequest =
-  | { requestId: AgentLaunchRequestId; agentSessionLaunchPlan?: undefined }
+  | { requestId: string; agentSessionLaunchPlan?: undefined }
   | {
       /** Keeps a preflighted route authoritative across workspace creation. */
       agentSessionLaunchPlan: AgentSessionLaunchPlan
@@ -148,5 +149,42 @@ export function launchOnceHostAnswered(
           )
         }
       : {})
+  }
+}
+
+export function launchTerminalOnHost(
+  args: LaunchAgentInNewTabArgs,
+  environmentId: string | null,
+  execution: AgentLaunchExecutionContext,
+  prompt: string
+): LaunchAgentInNewTabResult {
+  if (args.beforeSurfaceOpen?.({ kind: 'host-published' }) === false) {
+    return null
+  }
+  const delivery = launchAgentInWebHostTab({
+    agent: args.agent,
+    worktreeId: args.worktreeId,
+    environmentId,
+    workspaceExecutionHostId: args.workspaceExecutionHostId,
+    groupId: args.groupId,
+    cwd: args.initialCwd,
+    ...(args.trustWorktreeId ? { trustWorktreeId: args.trustWorktreeId } : {}),
+    sessionOptions: args.sessionOptions,
+    prompt,
+    promptDelivery: args.promptDelivery ?? 'auto-submit',
+    agentArgs: args.actionAgentArgs === undefined ? args.agentArgs : undefined,
+    actionAgentArgs: args.actionAgentArgs,
+    launchPlatform: execution.resolvedLaunchPlatform,
+    launchShell: execution.queuedShell,
+    viewMode: 'terminal',
+    ...(args.activate === false ? { activate: false } : {}),
+    autoFocus: args.autoFocus,
+    onPromptDelivered: args.onPromptDelivered
+  })
+  return {
+    surface: { kind: 'host-published' },
+    terminalCompletion: delivery,
+    pasteDraftAfterLaunch: false,
+    ...(prompt ? { promptDeliveryResult: delivery } : {})
   }
 }
