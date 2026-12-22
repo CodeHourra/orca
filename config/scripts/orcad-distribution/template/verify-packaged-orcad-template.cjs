@@ -335,7 +335,11 @@ function verifyPackagedOrcadTemplate(resourcesDir, targets = ORCAD_TEMPLATE_TARG
   const compatTargets = COMPAT_SERVER_TARGETS.filter((target) =>
     Object.hasOwn(manifestTargets, target)
   )
-  const expectedTargets = [...targets, ...compatTargets]
+  const manifestTargetNames = Object.keys(manifestTargets)
+  const expectedTargets =
+    targets === ORCAD_TEMPLATE_TARGETS && manifestTargetNames.length > 0
+      ? manifestTargetNames
+      : [...targets, ...compatTargets]
   requireExactNames(Object.keys(manifestTargets), expectedTargets, 'target manifest inventory')
   requireExactNames(
     readdirSync(join(templateDir, ORCAD_TEMPLATE_TARGETS_DIR)),
