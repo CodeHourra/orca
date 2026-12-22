@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createLocalBuildVersion, getLocalMacElectronBuilderArgs } from './build-mac-local.mjs'
+import { buildMacLocalElectronBuilderArgs, createLocalBuildVersion } from './build-mac-local.mjs'
 
 describe('createLocalBuildVersion', () => {
   it('creates unique valid prerelease versions without changing the release base', () => {
@@ -14,9 +14,9 @@ describe('createLocalBuildVersion', () => {
   })
 })
 
-describe('getLocalMacElectronBuilderArgs', () => {
+describe('buildMacLocalElectronBuilderArgs', () => {
   it('defaults to a host-arch DMG-only package for local verification', () => {
-    expect(getLocalMacElectronBuilderArgs({ arch: 'arm64' })).toEqual([
+    expect(buildMacLocalElectronBuilderArgs({ hostArch: 'arm64' })).toEqual([
       'exec',
       'electron-builder',
       '--config',
@@ -27,7 +27,7 @@ describe('getLocalMacElectronBuilderArgs', () => {
       '--publish',
       'never'
     ])
-    expect(getLocalMacElectronBuilderArgs({ arch: 'x64' })).toEqual([
+    expect(buildMacLocalElectronBuilderArgs({ hostArch: 'x64' })).toEqual([
       'exec',
       'electron-builder',
       '--config',
@@ -41,7 +41,7 @@ describe('getLocalMacElectronBuilderArgs', () => {
   })
 
   it('keeps the dual-arch dmg+zip path behind an explicit full flag', () => {
-    expect(getLocalMacElectronBuilderArgs({ full: true })).toEqual([
+    expect(buildMacLocalElectronBuilderArgs({ env: { ORCA_LOCAL_MAC_FULL: '1' } })).toEqual([
       'exec',
       'electron-builder',
       '--config',
