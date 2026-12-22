@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 
 export function createLocalBuildVersion(baseVersion, timestamp, commit) {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(baseVersion)) {
@@ -28,69 +28,72 @@ export function getLocalBuildIdentity() {
   }
 }
 
-// Why: local verification only needs the host-arch DMG. Dual-arch + zip roughly
-// doubles electron-builder time (native rebuild + sign + package per slice).
-export function getLocalMacElectronBuilderArgs(options = {}) {
-  // Why: electron-builder publishes implicitly when it detects CI, and a local
-  // build has no GH_TOKEN, so the DMG is built and then thrown away on upload.
-  const noPublish = ['--publish', 'never']
-  const full = options.full === true
-  if (full) {
-    return [
-      'exec',
-      'electron-builder',
-      '--config',
-      'config/electron-builder.config.cjs',
-      '--mac',
-      ...noPublish
-    ]
-  }
-  const arch = options.arch ?? process.arch
+export function buildMacLocalElectronBuilderArgs({
+  env = process.env,
+  hostArch = process.arch,
+  extraArgs = []
+} = {}) {
+  const full = env.ORCA_LOCAL_MAC_FULL === '1'
+  const arch = env.ORCA_LOCAL_MAC_ARCH || hostArch
+  const hasExplicitArch = extraArgs.some(
+    (arg) => arg === '--x64' || arg === '--arm64' || arg === '--universal'
+  )
   const archFlag = arch === 'arm64' ? '--arm64' : arch === 'x64' ? '--x64' : null
-  if (!archFlag) {
-    throw new Error(`Unsupported local mac build architecture: ${arch}`)
-  }
-  return [
+  const args = [
     'exec',
     'electron-builder',
     '--config',
     'config/electron-builder.config.cjs',
-    '--mac',
-    'dmg',
-    archFlag,
-    ...noPublish
+    '--mac'
   ]
+  if (!full && !hasExplicitArch) {
+    if (!archFlag) throw new Error(`Unsupported local mac build architecture: ${arch}`)
+    args.push('dmg', archFlag, '--publish', 'never')
+  }
+  const configuredBunAot = env.ORCA_BUNDLED_BUN_AOT_RUNTIME?.trim()
+  // Restrict to host arch unless the configured path explicitly provides both macOS slices.
+  // Explicit target names (`dmg zip`) prevent electron-builder from expanding `mac.target` back to both arches.
+  if (!hasExplicitArch && configuredBunAot && !configuredBunAot.includes('${arch}')) {
+    const resolved = resolve(configuredBunAot)
+    const hasBothMacSlices =
+      existsSync(resolved) &&
+      lstatSync(resolved).isDirectory() &&
+      existsSync(join(resolved, 'orca-runtime-darwin-x64')) &&
+      existsSync(join(resolved, 'orca-runtime-darwin-arm64'))
+    if (!hasBothMacSlices && (hostArch === 'x64' || hostArch === 'arm64')) {
+      args.push('dmg', 'zip', `--${hostArch}`)
+    }
+  }
+  args.push(...extraArgs)
+  if (full && !args.includes('--publish')) args.push('--publish', 'never')
+  return args
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
   const identity = getLocalBuildIdentity()
-  const full = process.env.ORCA_LOCAL_MAC_FULL === '1'
-  // Why: Development-cert deep sign of AgentIDE.app often stalls local verification for minutes.
+  const version = process.env.ORCA_LOCAL_BUILD_VERSION?.trim() || identity.version
   const skipSign = process.env.ORCA_LOCAL_MAC_SKIP_SIGN === '1'
-  const builderArgs = getLocalMacElectronBuilderArgs({
-    full,
-    ...(process.env.ORCA_LOCAL_MAC_ARCH ? { arch: process.env.ORCA_LOCAL_MAC_ARCH } : {})
-  })
-  const scope = full
-    ? 'dmg+zip x64+arm64'
-    : `dmg ${process.env.ORCA_LOCAL_MAC_ARCH ?? process.arch}`
-  const signLabel = skipSign ? 'unsigned' : 'signed'
+  const full = process.env.ORCA_LOCAL_MAC_FULL === '1'
+  const scope = full ? 'dmg+zip x64+arm64' : `dmg ${process.env.ORCA_LOCAL_MAC_ARCH || process.arch}`
   console.log(
-    `[build:mac] local update version ${identity.version} (productName=AgentIDE, ${scope}, ${signLabel})`
+    `[build:mac] local update version ${version} (productName=AgentIDE, ${scope}, ${skipSign ? 'unsigned' : 'signed'})`
   )
-  execFileSync(process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm', builderArgs, {
-    env: {
-      ...process.env,
-      ORCA_BUILD_COMMIT: identity.commit,
-      ORCA_LOCAL_BUILD_VERSION: identity.version,
-      ...(skipSign
-        ? {
-            CSC_IDENTITY_AUTO_DISCOVERY: 'false',
-            // Why: force ad-hoc for outer app + afterPack helpers (they read CSC_NAME).
-            CSC_NAME: '-'
-          }
-        : {})
-    },
-    stdio: 'inherit'
-  })
+  execFileSync(
+    process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm',
+    buildMacLocalElectronBuilderArgs({ extraArgs: process.argv.slice(2) }),
+    {
+      env: {
+        ...process.env,
+        ORCA_BUILD_COMMIT: process.env.ORCA_BUILD_COMMIT?.trim() || identity.commit,
+        ORCA_LOCAL_BUILD_VERSION: version,
+        ...(skipSign
+          ? {
+              CSC_IDENTITY_AUTO_DISCOVERY: 'false',
+              CSC_NAME: '-'
+            }
+          : {})
+      },
+      stdio: 'inherit'
+    }
+  )
 }
